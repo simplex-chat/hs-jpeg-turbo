@@ -1,0 +1,125 @@
+cabal-version: 3.0
+
+name:           JuicyPixels-sandbox
+version:        0.1.0.0
+synopsis:       JPEG, PNG, WebP, GIF, BMP and TIFF decoding and picture preparation in a WebAssembly sandbox
+description:    JPEG, PNG, WebP, GIF, BMP and TIFF decoding of JuicyPixels images and of animation frames by libjpeg-turbo, libspng, libwebp, Wuffs, libtiff and zlib, with the colours of ICC profiles converted by skcms to sRGB, Display P3 or the grey of sRGB, and the preparation of pictures to send, scaled by stb_image_resize, sharpened and encoded by mozjpeg or libspng within a size, compiled to WebAssembly and translated to C by wasm2c, with bounds checks, a call depth limit, a memory limit and a deadline for each decode, each frame and each preparation.
+category:       Codec, Image
+author:         simplex.chat
+maintainer:     chat@simplex.chat
+copyright:      2026 SimpleX Chat Ltd
+license:        BSD-3-Clause AND Apache-2.0 AND MIT AND IJG AND Zlib AND BSD-2-Clause AND libtiff AND CC0-1.0
+license-files:
+    LICENSE
+    cbits/wasm2c/LICENSE
+    cbits/wasm2c/simde/COPYING
+    cbits/licenses/mozjpeg/LICENSE.md
+    cbits/licenses/mozjpeg/README.ijg
+    cbits/licenses/libspng/LICENSE
+    cbits/licenses/miniz/LICENSE
+    cbits/licenses/libwebp/COPYING
+    cbits/licenses/libwebp/PATENTS
+    cbits/licenses/musl/COPYRIGHT
+    cbits/licenses/cloudlibc/LICENSE
+    cbits/licenses/emscripten/LICENSE
+    cbits/licenses/wuffs/LICENSE
+    cbits/licenses/libtiff/LICENSE.md
+    cbits/licenses/libtiff/NOTICES
+    cbits/licenses/zlib/LICENSE
+    cbits/licenses/skcms/LICENSE
+    cbits/licenses/compact-icc-profiles/license
+    cbits/licenses/stb/LICENSE
+build-type:     Simple
+extra-source-files:
+    CHANGELOG.md
+    cbits/*.h
+    cbits/image-wasm.c
+    cbits/wasm2c/*.h
+    cbits/wasm2c/*.inc
+    cbits/wasm2c/simde/*.h
+    cbits/wasm2c/simde/wasm/*.h
+    guest/*.c
+    guest/*.h
+    guest/mozjpeg/*.patch
+    guest/stb/*.h
+    guest/stb/*.patch
+
+source-repository head
+  type: git
+  location: https://github.com/simplex-chat/hs-jpeg-turbo
+
+common options
+  default-extensions:
+      BangPatterns
+      BlockArguments
+      ImportQualifiedPost
+      LambdaCase
+      NamedFieldPuns
+      OverloadedStrings
+      TupleSections
+      TypeApplications
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints
+  default-language: Haskell2010
+
+library
+  import: options
+  exposed-modules:
+      Codec.Picture.Sandbox
+  hs-source-dirs:
+      src
+  ghc-options: -Wmissing-export-lists
+  cc-options: -O2 -ffp-contract=off -DWASM_RT_STACK_DEPTH_COUNT=1 -DWASM_RT_MAX_CALL_STACK_DEPTH=128
+  include-dirs:
+      cbits
+      cbits/wasm2c
+  c-sources:
+      cbits/aeabi.c
+      cbits/clock.c
+      cbits/host.c
+      cbits/module.c
+      cbits/wasm2c/wasm-rt-mem-impl.c
+  build-depends:
+      JuicyPixels
+    , base >=4.7 && <5
+    , bytestring
+    , transformers
+    , vector
+  if os(android) || (os(osx) && arch(aarch64))
+    cc-options: -O3
+
+test-suite JuicyPixels-sandbox-test
+  import: options
+  type: exitcode-stdio-1.0
+  main-is: Spec.hs
+  other-modules:
+      Reference
+      SandboxTest
+  hs-source-dirs:
+      test
+  ghc-options: -threaded -rtsopts -with-rtsopts=-N
+  cc-options: -ffp-contract=off
+  include-dirs:
+      guest/stb
+  c-sources:
+      guest/stbir.c
+      test/jpeg.c
+  build-tool-depends:
+      tasty-discover:tasty-discover
+  build-depends:
+      JuicyPixels
+    , JuicyPixels-jpeg-turbo
+    , JuicyPixels-sandbox
+    , JuicyPixels-spng
+    , base >=4.7 && <5
+    , base64-bytestring
+    , bytestring
+    , cryptohash-md5
+    , directory
+    , filepath
+    , jpeg-turbo:{jpeg-turbo, reference}
+    , tasty
+    , tasty-discover
+    , tasty-hunit
+    , transformers
+    , vector
+    , zlib

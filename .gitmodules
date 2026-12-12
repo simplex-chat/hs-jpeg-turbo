@@ -7,3 +7,18 @@
 [submodule "JuicyPixels-spng/cbits/miniz"]
 	path = JuicyPixels-spng/cbits/miniz
 	url = https://github.com/richgel999/miniz
+[submodule "JuicyPixels-sandbox/guest/libwebp"]
+	path = JuicyPixels-sandbox/guest/libwebp
+	url = https://github.com/webmproject/libwebp
+[submodule "JuicyPixels-sandbox/guest/wuffs"]
+	path = JuicyPixels-sandbox/guest/wuffs
+	url = https://github.com/google/wuffs-mirror-release-c
+[submodule "JuicyPixels-sandbox/guest/libtiff"]
+	path = JuicyPixels-sandbox/guest/libtiff
+	url = https://gitlab.com/libtiff/libtiff
+[submodule "JuicyPixels-sandbox/guest/zlib"]
+	path = JuicyPixels-sandbox/guest/zlib
+	url = https://github.com/madler/zlib
+[submodule "JuicyPixels-sandbox/guest/skcms"]
+	path = JuicyPixels-sandbox/guest/skcms
+	url = https://skia.googlesource.com/skcms

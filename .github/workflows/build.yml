@@ -7,6 +7,15 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full matrix and the armv7 job
+        type: boolean
+        default: false
+      measure:
+        description: Run the sandbox measurements on every target
+        type: boolean
+        default: false
 
 defaults:
   run:
@@ -23,7 +32,7 @@ jobs:
           - os: ubuntu-22.04
             ghc: 9.6.3
     env: &build-env
-      mozjpeg_cmake: "-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR:PATH=lib -DBUILD=20250623 -DBUILD_SHARED_LIBS=OFF -DPNG_SUPPORTED=OFF -DWITH_ARITH_DEC=1 -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+      mozjpeg_cmake: "-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_INSTALL_LIBDIR:PATH=lib -DBUILD=20250623 -DBUILD_SHARED_LIBS=OFF -DPNG_SUPPORTED=OFF -DWITH_ARITH_DEC=1 -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
     steps: &build-steps
       - uses: actions/checkout@v6
         with:
@@ -61,14 +70,80 @@ jobs:
 
       - run: cabal build --enable-tests all
 
+      - name: Build the sandbox library from its source distribution, which contains every file of its cbits
+        if: matrix.os == 'ubuntu-22.04' && matrix.ghc == '9.6.3'
+        run: |
+          cabal sdist JuicyPixels-sandbox --output-directory="$RUNNER_TEMP/sdist"
+          tar -xzf "$RUNNER_TEMP"/sdist/JuicyPixels-sandbox-*.tar.gz -C "$RUNNER_TEMP/sdist"
+          cd "$RUNNER_TEMP"/sdist/JuicyPixels-sandbox-*/
+          diff <(find "$GITHUB_WORKSPACE/JuicyPixels-sandbox/cbits" -type f -printf '%P\n' | sort) <(find cbits -type f -printf '%P\n' | sort)
+          cabal build lib:JuicyPixels-sandbox
+
+      - name: Report the size of the sandbox library
+        run: |
+          lib=$(find dist-newstyle -name 'libHSJuicyPixels-sandbox-*.a' -not -name '*_p.a')
+          {
+            echo "JuicyPixels-sandbox library, $RUNNER_OS $RUNNER_ARCH, GHC ${{ matrix.ghc }}: $(wc -c < "$lib") bytes"
+            if [ "$RUNNER_OS" = Linux ]; then size -t "$lib" | sed -n '1p;$p'; fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the sandbox library for symbols and sections of compiler thread-local variables
+        if: runner.os != 'Windows'
+        run: |
+          lib=$(find dist-newstyle -name 'libHSJuicyPixels-sandbox-*.a' -not -name '*_p.a')
+          if [ "$RUNNER_OS" = macOS ]; then
+            if otool -l "$lib" | grep -E 'sectname __thread_'; then exit 1; fi
+          else
+            if readelf -S -W "$lib" | grep -E '\.t(data|bss)'; then exit 1; fi
+          fi
+          if nm -A "$lib" | grep -E '__tls_get_addr|__emutls|_tlv_'; then exit 1; fi
+
       - name: Show Neon symbols in the library
         if: runner.arch == 'ARM64'
         run: |
-          lib=$(find dist-newstyle -name 'libHSjpeg-turbo-*.a' -not -name '*_p.a')
+          lib=$(find dist-newstyle -name 'libHSjpeg-turbo-*.a' -not -name '*_p.a' -not -name '*-reference.a')
           nm -A -g "$lib" | grep -E 'neon\.o.* T _?jsimd_'
           nm -A -g "$lib" | grep -E 'jsimd\.o.* T _?jsimd_can_'
 
+      - &webp-test-data
+        name: Clone libwebp test data
+        run: |
+          git clone --quiet https://chromium.googlesource.com/webm/libwebp-test-data "$RUNNER_TEMP/libwebp-test-data"
+          git -C "$RUNNER_TEMP/libwebp-test-data" checkout --quiet 06ddd96e276c2c638a72d39d3c0f340afd61978c
+          echo "WEBP_TEST_DATA=$RUNNER_TEMP/libwebp-test-data" >> "$GITHUB_ENV"
+
+      - &webp-tall
+        name: Encode tall WebP files with their source pixels
+        env:
+          CC: ${{ env.ghc_cc }}
+          LDFLAGS: ${{ env.ghc_ldflags }}
+        run: |
+          libwebp=JuicyPixels-sandbox/guest/libwebp
+          mkdir -p dist-newstyle
+          "${CC:-cc}" -O2 -I "$libwebp" -I "$libwebp/src" "$libwebp"/src/*/*.c "$libwebp"/sharpyuv/*.c .github/scripts/webp-encode.c ${LDFLAGS:-} -lm -o dist-newstyle/webp-encode.exe
+          dist-newstyle/webp-encode.exe "$WEBP_TEST_DATA"
+
+      - &gif-test-suite
+        name: Clone the GIF test suite of pygif
+        run: |
+          git clone --quiet https://github.com/robert-ancell/pygif "$RUNNER_TEMP/pygif"
+          git -C "$RUNNER_TEMP/pygif" checkout --quiet 741b282047e0dde112e5ac2df0c7f8f923cb5df6
+          echo "GIF_TEST_SUITE=$RUNNER_TEMP/pygif/test-suite" >> "$GITHUB_ENV"
+
       - run: cabal test --enable-tests --test-show-details=direct all
+
+      - name: Decode a JPEG of 2000000 ICC profile segments within a GHC heap of 128 MiB
+        run: cabal test --enable-tests --test-show-details=direct --test-options='-p jpegIccSegments +RTS -M128m -RTS' JuicyPixels-sandbox
+
+      - name: Time the prepared pictures against master's pipeline, with no other test running
+        if: runner.os == 'Linux' && matrix.ghc == '9.6.3'
+        run: cabal test --enable-tests --test-show-details=direct --test-options='-p prepareSameAsReference -j 1' JuicyPixels-sandbox
+
+      - name: Compare the prepared pictures, a near-white picture with dark detail included, with master's C code paths in place of Neon
+        if: runner.arch == 'ARM64'
+        env:
+          JSIMD_FORCENONE: 1
+        run: cabal test --enable-tests --test-show-details=direct --test-options='-p prepareSameAsReference' JuicyPixels-sandbox
 
       - name: Build mozjpeg with CMake (Linux, macOS)
         if: runner.os != 'Windows'
@@ -131,9 +206,83 @@ jobs:
         if: matrix.os == 'ubuntu-22.04' && matrix.ghc == '9.6.3'
         run: bash .github/scripts/coverage.sh
 
+  sandbox-generate:
+    name: image decoders to WebAssembly and C, compared with the committed C
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Download wasi-sdk 34 and the notices of its wasi-libc, wabt 1.0.42, the SSE2 headers and licence of Emscripten 6.0.13, and three profiles and the licence of Compact-ICC-Profiles
+        run: |
+          tools=$RUNNER_TEMP/tools
+          mkdir -p "$tools/wasi-sdk" "$tools/wasi-libc" "$tools/wabt" "$tools/wabt-src" "$tools/emscripten" "$tools/compact-icc-profiles"
+          curl -fsSL -o "$tools/wasi-sdk.tar.gz" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          curl -fsSL -o "$tools/wasi-libc/musl-COPYRIGHT" https://raw.githubusercontent.com/WebAssembly/wasi-libc/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13/libc-top-half/musl/COPYRIGHT
+          curl -fsSL -o "$tools/wasi-libc/cloudlibc-LICENSE" https://raw.githubusercontent.com/WebAssembly/wasi-libc/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13/libc-bottom-half/cloudlibc/LICENSE
+          curl -fsSL -o "$tools/wabt.tar.gz" https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz
+          curl -fsSL -o "$tools/wabt-src.tar.xz" https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42.tar.xz
+          for header in xmmintrin.h emmintrin.h; do
+            curl -fsSL -o "$tools/emscripten/$header" "https://raw.githubusercontent.com/emscripten-core/emscripten/e13ee988ce3d87a738dd8f3661d02223308c412a/system/include/compat/$header"
+          done
+          curl -fsSL -o "$tools/emscripten/LICENSE" https://raw.githubusercontent.com/emscripten-core/emscripten/e13ee988ce3d87a738dd8f3661d02223308c412a/LICENSE
+          for file in profiles/sRGB-v4.icc profiles/DisplayP3-v4.icc profiles/sGrey-v4.icc license; do
+            curl -fsSL -o "$tools/compact-icc-profiles/$(basename "$file")" "https://raw.githubusercontent.com/saucecontrol/Compact-ICC-Profiles/bdd84663061bc4ae95ca70decff54f581e27f702/$file"
+          done
+          sha256sum --check <<EOF
+          b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  $tools/wasi-sdk.tar.gz
+          b870108ec5e7790e9f9919064f1b9421d62d5f9b0e6c230c6adf7ea2da62e97b  $tools/wasi-libc/musl-COPYRIGHT
+          c8b789cf5a746611e6300a0cc7750dbf92b61912a709d04e639245f7290656d0  $tools/wasi-libc/cloudlibc-LICENSE
+          84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  $tools/wabt.tar.gz
+          a76cda3c174a43097863a07fc0b0c202f770f53e21806ea2636f167d1ffb1e30  $tools/wabt-src.tar.xz
+          9d3ebd5ec58e07bc97a788cd0ef21559adcbbc5f11bb779eb1864f45f8d167b9  $tools/emscripten/xmmintrin.h
+          ca357b61aa173bd5e617bc0b149c0165b57d21210787eeff5367175dfe63c947  $tools/emscripten/emmintrin.h
+          620a78084fc7ca97c0b5dea9abf891f3ffcadfdbf305276f099c9c4e12fc1d86  $tools/emscripten/LICENSE
+          c56e1685d888f5edb92fe07f2750f387f8fe8e91b32ff8fb0b56bfbbb9458353  $tools/compact-icc-profiles/sRGB-v4.icc
+          cb51de38e482ee974c0c76b9689e16aad04bad16e226fed2f30c842d15ff3a3d  $tools/compact-icc-profiles/DisplayP3-v4.icc
+          00c0f94e09127520a17dc0e1d9264b5702081d96dbdb1549ee88e3631ce42a9d  $tools/compact-icc-profiles/sGrey-v4.icc
+          469d87b5fa48f8aaf69e25f4fcac3a309c97dbb7d561b917638abdb640e004d9  $tools/compact-icc-profiles/license
+          EOF
+          tar -xzf "$tools/wasi-sdk.tar.gz" -C "$tools/wasi-sdk" --strip-components=1
+          tar -xzf "$tools/wabt.tar.gz" -C "$tools/wabt" --strip-components=1
+          tar -xJf "$tools/wabt-src.tar.xz" -C "$tools/wabt-src" --strip-components=1
+          {
+            echo "WASI_SDK=$tools/wasi-sdk"
+            echo "WASI_LIBC_NOTICES=$tools/wasi-libc"
+            echo "WABT=$tools/wabt"
+            echo "WABT_SRC=$tools/wabt-src"
+            echo "EMSCRIPTEN_COMPAT=$tools/emscripten"
+            echo "COMPACT_ICC_PROFILES=$tools/compact-icc-profiles"
+          } >> "$GITHUB_ENV"
+
+      - name: Build wasm2c 1.0.42 with the memory base kept in a local also for memory grown by realloc, and bounds checks of the accesses whose offset reaches beyond 2 MiB
+        run: |
+          patch -d "$WABT_SRC" -p1 < .github/scripts/wasm2c-memory-base.patch
+          patch -d "$WABT_SRC" -p1 < .github/scripts/wasm2c-guard-offset.patch
+          cmake -S "$WABT_SRC" -B "$RUNNER_TEMP/wabt-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_LIBWASM=OFF -DWITH_WASI=OFF
+          cmake --build "$RUNNER_TEMP/wabt-build" --target wasm2c --parallel
+          cp "$RUNNER_TEMP/wabt-build/wasm2c" "$WABT/bin/wasm2c"
+
+      - name: Compile the decoders to WebAssembly, add the call depth counter and translate them to C
+        run: bash .github/scripts/wasm-generate.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox-generated
+          path: |
+            JuicyPixels-sandbox/cbits
+            JuicyPixels-sandbox/guest/profiles.h
+
+      - name: Compare the generated files with the committed files
+        run: |
+          git add --intent-to-add JuicyPixels-sandbox/cbits JuicyPixels-sandbox/guest/profiles.h
+          git diff --stat --exit-code -- JuicyPixels-sandbox/cbits JuicyPixels-sandbox/guest/profiles.h
+
   build-full:
     name: ${{ matrix.os }}, GHC ${{ matrix.ghc }}
-    if: &full-run ${{ !(github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == true || (github.event_name == 'push' && github.repository != 'simplex-chat/hs-jpeg-turbo')) }}
+    if: &full-run ${{ !((github.event_name == 'workflow_dispatch' && !inputs.full) || github.event.pull_request.draft == true || (github.event_name == 'push' && github.repository != 'simplex-chat/hs-jpeg-turbo')) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -143,7 +292,7 @@ jobs:
             ghc: 8.10.7
           - os: ubuntu-22.04-arm
             ghc: 9.6.3
-          - os: macos-latest
+          - os: macos-26
             ghc: 9.6.3
           - os: macos-15-intel
             ghc: 9.6.3
@@ -182,5 +331,372 @@ jobs:
       - name: Compare JPEGs encoded with Neon and with the C code paths
         run: bash .github/scripts/armv7-check.sh
 
-      - name: Compare PNGs decoded by the armv7 and aarch64 builds
-        run: bash .github/scripts/png-check.sh
+      - name: Compare the conversions of 64-bit integers to floating point by the package's ARM EABI helpers with GCC's
+        run: |
+          bash .github/scripts/aeabi-check.sh dist-newstyle/aeabi-check.exe arm-linux-gnueabihf-gcc -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -static
+          dist-newstyle/aeabi-check.exe
+
+  sandbox-sanitizers:
+    name: sandbox with sanitizers on truncated and changed images
+    if: *full-run
+    needs: sandbox-fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-fixtures
+          path: ${{ runner.temp }}/sandbox-fixtures
+
+      - *webp-test-data
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev
+
+      - name: Decode truncated and changed images and animations, and stop decodes, loops and recursion by the deadline and the call depth, in the sandbox with address and undefined behaviour sanitizers
+        env:
+          CC: clang-18
+          FIXTURES: ${{ runner.temp }}/sandbox-fixtures
+        run: bash .github/scripts/sandbox-sanitize.sh
+
+  sandbox-fixtures:
+    name: sandbox workloads, the largest picked images and the reference outputs
+    if: &sandbox-run ${{ inputs.measure || !((github.event_name == 'workflow_dispatch' && !inputs.full) || github.event.pull_request.draft == true || (github.event_name == 'push' && github.repository != 'simplex-chat/hs-jpeg-turbo')) }}
+    needs: sandbox-macos-tiffs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-tiffs
+          path: ${{ runner.temp }}/macos-tiffs
+
+      - *webp-test-data
+
+      - *gif-test-suite
+
+      - name: Install libjpeg and zlib for tiffcp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libjpeg-turbo8-dev zlib1g-dev
+
+      - name: Encode the workloads, the animations, the largest picked images and the generated images, copy the libwebp test data, md5s, the GIF test suite, the TIFF files of libtiff and macOS and the renderings of ImageIO, write TIFF files of other codecs, and write pictures with colour profiles and their conversions by Pillow's ImageCms
+        env:
+          MACOS_TIFFS: ${{ runner.temp }}/macos-tiffs
+        run: bash .github/scripts/sandbox-fixtures.sh "$RUNNER_TEMP/sandbox-fixtures"
+
+      - name: Decode the corpus in the reference build of the sandbox
+        env:
+          FIXTURES: ${{ runner.temp }}/sandbox-fixtures
+          REFERENCE: ${{ runner.temp }}/sandbox-fixtures/reference.tsv
+        run: bash .github/scripts/sandbox-measure.sh "Linux x86-64, the reference build" "reference|gcc -O2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-fixtures
+          path: ${{ runner.temp }}/sandbox-fixtures
+
+  sandbox-macos-tiffs:
+    name: TIFF files that macOS writes for copied images, and the TIFF codecs that ImageIO decodes
+    if: *sandbox-run
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Write TIFF files with ImageIO and AppKit, render two of them in sRGB with ImageIO, copy images with screencapture, Preview and Finder, and decode TIFF files of other codecs with ImageIO
+        run: bash .github/scripts/macos-tiffs.sh "$RUNNER_TEMP/macos-tiffs"
+
+      - name: List the layouts of the TIFF files
+        run: python3 -I .github/scripts/tiff-layouts.py "$RUNNER_TEMP/macos-tiffs" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-tiffs
+          path: ${{ runner.temp }}/macos-tiffs
+
+  sandbox-measure:
+    name: sandbox checks and measurements on ${{ matrix.platform }}
+    if: *sandbox-run
+    needs: sandbox-fixtures
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x86-64
+            os: ubuntu-24.04
+            count: 1
+            configs: |
+              gcc|gcc -O2
+              clang|clang -O2
+              gcc-O3|gcc -O3
+              clang-O3|clang -O3
+          - platform: Linux aarch64
+            os: ubuntu-24.04-arm
+            configs: |
+              gcc|gcc -O2
+              clang|clang -O2
+              gcc-O3|gcc -O3
+              clang-O3|clang -O3
+          - platform: macOS aarch64
+            os: macos-26
+            configs: |
+              clang|cc -O2
+              clang-O3|cc -O3
+          - platform: macOS x86-64
+            os: macos-15-intel
+            configs: |
+              clang|cc -O2
+              clang-O3|cc -O3
+          - platform: Windows x86-64
+            os: windows-latest
+            libs: -lm
+            python: python
+            configs: |
+              clang|GHC_CC -O2 -fuse-ld=lld --rtlib=compiler-rt
+              clang-O3|GHC_CC -O3 -fuse-ld=lld --rtlib=compiler-rt
+          - platform: armv7 static on ubuntu-24.04-arm
+            os: ubuntu-24.04-arm
+            size: arm-linux-gnueabihf-size
+            configs: |
+              gcc|arm-linux-gnueabihf-gcc -static -march=armv7-a -mfpu=neon -mfloat-abi=hard -O2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-fixtures
+          path: ${{ runner.temp }}/sandbox-fixtures
+
+      - name: Install clang and the armv7 cross compilers of C and C++
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
+
+      - uses: simplex-chat/setup-haskell-action@v2
+        if: runner.os == 'Windows'
+        with:
+          ghc-version: 9.6.3
+          cabal-version: 3.10.2.0
+
+      - name: Select GHC's C compiler (Windows)
+        if: runner.os == 'Windows'
+        run: echo "ghc_cc=$(cygpath -m "$(ghc --print-libdir)/../mingw/bin/clang.exe")" >> "$GITHUB_ENV"
+
+      - name: Show the CPU
+        run: |
+          case $RUNNER_OS in
+            Linux) lscpu ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors" ;;
+          esac
+
+      - name: Check and measure the sandbox against the native decoders
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          COUNT: ${{ matrix.count || '' }}
+          SIZE: ${{ matrix.size }}
+          LIBS: ${{ matrix.libs }}
+          PYTHON: ${{ matrix.python }}
+          FIXTURES: ${{ runner.temp }}/sandbox-fixtures
+          MEASURE: ${{ inputs.measure }}
+        run: |
+          configs=()
+          while IFS= read -r config; do
+            configs+=("${config/GHC_CC/${ghc_cc:-}}")
+          done < <(printf '%s\n' "$CONFIGS" | sed '/^$/d')
+          if [ "$MEASURE" != true ]; then
+            configs=("${configs[0]}")
+          fi
+          bash .github/scripts/sandbox-measure.sh "${{ matrix.platform }}" "${configs[@]}"
+
+  sandbox-android-build:
+    name: sandbox builds by the compilers of the core's nix builds for Android
+    if: *sandbox-run
+    runs-on: ubuntu-24.04
+    env:
+      SIMPLEX_CHAT_REV: 9c502559140e62c888f4c6af9e2a3ecdf11963bb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Install Nix with the caches of the core's Android build
+        run: bash .github/scripts/sandbox-nix.sh
+
+      - name: Fetch the C compilers of the core's armv7a and aarch64 builds
+        run: |
+          for target in armv7a aarch64; do
+            nix build -L --impure --out-link "$RUNNER_TEMP/cc-$target" --expr "import ./.github/scripts/sandbox-cc.nix { rev = \"$SIMPLEX_CHAT_REV\"; target = \"$target\"; }"
+            ls "$RUNNER_TEMP/cc-$target/bin"
+            cc=$(ls "$RUNNER_TEMP/cc-$target"/bin/*-cc | head -1)
+            "$cc" --version
+            echo "cc_$target=$cc" >> "$GITHUB_ENV"
+          done
+          echo "ld_aarch64=$(ls "$RUNNER_TEMP"/cc-aarch64/bin/*-ld.lld | head -1)" >> "$GITHUB_ENV"
+          unwind=$(nix-store -qR "$(readlink -f "$RUNNER_TEMP/cc-aarch64")" | grep -E -- '-libunwind-aarch64-unknown-linux-android-[0-9.]+$' | head -1)
+          ls "$unwind/lib"
+          echo "unwind_aarch64=$unwind/lib" >> "$GITHUB_ENV"
+          printf '.section .tbss,"awT",%%nobits\n.p2align 5\n.zero 1\n' > "$RUNNER_TEMP/tls-align.s"
+          "$(ls "$RUNNER_TEMP"/cc-armv7a/bin/*-cc | head -1)" -c "$RUNNER_TEMP/tls-align.s" -o "$RUNNER_TEMP/tls-align.o"
+
+      - name: Check the sandbox objects for symbols and sections of compiler thread-local variables
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm
+          bash .github/scripts/sandbox-tls.sh "Android armv7a" "$cc_armv7a"
+          bash .github/scripts/sandbox-tls.sh "Android aarch64" "$cc_aarch64"
+
+      - name: Check that the armv7a objects define the ARM EABI helpers of conversions from 64-bit integers to floating point
+        run: bash .github/scripts/aeabi-symbols.sh "dist-newstyle/sandbox-tls/Android armv7a"
+
+      - name: Build the native and sandboxed decoders
+        env:
+          BUILD_ONLY: 1
+          LIBS: -lm
+          SIZE: llvm-size
+          MEASURE: ${{ inputs.measure }}
+        run: |
+          levels=O3
+          if [ "$MEASURE" = true ]; then
+            levels="O2 O3"
+          fi
+          configs=()
+          for level in $levels; do
+            suffix=${level/O2/}
+            configs+=("nixpkgs-aarch64${suffix:+-$suffix}|$cc_aarch64 -static -$level -Wno-pass-failed --ld-path=$ld_aarch64 -L$unwind_aarch64")
+            configs+=("ndk-armv7a${suffix:+-$suffix}|$cc_armv7a -static -no-pie -$level -Wno-pass-failed -Wl,$RUNNER_TEMP/tls-align.o")
+            if [ "$MEASURE" = true ]; then
+              configs+=("ndk-armv7a-neon${suffix:+-$suffix}|$cc_armv7a -static -no-pie -$level -mfpu=neon -Wno-pass-failed -Wl,$RUNNER_TEMP/tls-align.o")
+            fi
+          done
+          bash .github/scripts/sandbox-measure.sh "Android, the core's nix compilers" "${configs[@]}"
+
+      - name: Build the comparison of the package's ARM EABI helpers with the conversions of the armv7a compiler
+        run: bash .github/scripts/aeabi-check.sh dist-newstyle/sandbox-measure/aeabi-check-ndk-armv7a.exe "$cc_armv7a" -static -no-pie -Wl,"$RUNNER_TEMP/tls-align.o"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-android
+          path: dist-newstyle/sandbox-measure/*.exe
+
+  sandbox-android-run:
+    name: sandbox checks and measurements of the Android builds on ubuntu-24.04-arm
+    needs: [sandbox-fixtures, sandbox-android-build]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-fixtures
+          path: ${{ runner.temp }}/sandbox-fixtures
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-android
+          path: dist-newstyle/sandbox-measure
+
+      - name: Compare the conversions of 64-bit integers to floating point by the package's ARM EABI helpers with the armv7a compiler's
+        run: |
+          chmod +x dist-newstyle/sandbox-measure/aeabi-check-ndk-armv7a.exe
+          dist-newstyle/sandbox-measure/aeabi-check-ndk-armv7a.exe
+
+      - name: Check and measure the sandbox against the reference and the native decoders
+        env:
+          PREBUILT: 1
+          FIXTURES: ${{ runner.temp }}/sandbox-fixtures
+          MEASURE: ${{ inputs.measure }}
+        run: |
+          configs=("nixpkgs-aarch64-O3|" "ndk-armv7a-O3|")
+          if [ "$MEASURE" = true ]; then
+            configs+=("nixpkgs-aarch64|" "ndk-armv7a|" "ndk-armv7a-neon|" "ndk-armv7a-neon-O3|")
+          fi
+          bash .github/scripts/sandbox-measure.sh "Android builds on Linux aarch64" "${configs[@]}"
+
+  sandbox-ios:
+    name: sandbox checks and measurements of the build by the compiler of the core's nix build for iOS
+    needs: sandbox-fixtures
+    runs-on: macos-26
+    env:
+      SIMPLEX_CHAT_REV: 9c502559140e62c888f4c6af9e2a3ecdf11963bb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-fixtures
+          path: ${{ runner.temp }}/sandbox-fixtures
+
+      - name: Install Nix with the caches of the core's builds
+        run: bash .github/scripts/sandbox-nix.sh
+
+      - name: Fetch the C compiler of the core's iOS build
+        run: |
+          nix build -L --impure --out-link "$RUNNER_TEMP/cc-ios" --expr "import ./.github/scripts/sandbox-cc.nix { rev = \"$SIMPLEX_CHAT_REV\"; target = \"ios\"; }"
+          "$RUNNER_TEMP/cc-ios/bin/cc" --version
+
+      - name: Check the sandbox objects for symbols and sections of compiler thread-local variables
+        run: bash .github/scripts/sandbox-tls.sh "iOS" "$RUNNER_TEMP/cc-ios/bin/cc"
+
+      - name: Open the sessions of the app at once in a process of the iOS simulator confined to the 63 GiB of an iOS app
+        run: bash .github/scripts/sandbox-ios-sessions.sh "$RUNNER_TEMP/sandbox-fixtures/workloads/photo-1280x720.jpg" 9
+
+      - name: Check and measure the sandbox against the reference and the native decoders
+        env:
+          FIXTURES: ${{ runner.temp }}/sandbox-fixtures
+          MEASURE: ${{ inputs.measure }}
+        run: |
+          bash .github/scripts/sandbox-measure.sh "macOS aarch64, the compiler of the core's iOS build" "nixpkgs-clang|$RUNNER_TEMP/cc-ios/bin/cc -O2" \
+            "nixpkgs-clang-O3|$RUNNER_TEMP/cc-ios/bin/cc -O3"
+
+  all-ok:
+    name: every job passed or was skipped
+    needs: [build, sandbox-generate, build-full, armv7, sandbox-sanitizers, sandbox-fixtures, sandbox-macos-tiffs, sandbox-measure, sandbox-android-build, sandbox-android-run, sandbox-ios]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compare the jobs of the workflow with the jobs that this job needs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          diff <(sed -n '/^jobs:$/,$ s/^  \([a-z0-9-]*\):$/\1/p' .github/workflows/build.yml | grep -vx all-ok | sort) \
+            <(python3 -I -c 'import json, os; print("\n".join(json.loads(os.environ["NEEDS"])))' | sort)
+
+      - name: Fail unless every job that the run is meant to run passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          FULL: *full-run
+          SANDBOX: *sandbox-run
+        run: |
+          python3 -I - <<'PY'
+          import json, os
+          full, sandbox = os.environ["FULL"] == "true", os.environ["SANDBOX"] == "true"
+          meant = {"build-full": full, "armv7": full, "sandbox-sanitizers": full, "sandbox-fixtures": sandbox, "sandbox-macos-tiffs": sandbox, "sandbox-measure": sandbox,
+                   "sandbox-android-build": sandbox, "sandbox-android-run": sandbox, "sandbox-ios": sandbox}
+          failed = [f"{job}: {need['result']}" for job, need in json.loads(os.environ["NEEDS"]).items()
+                    if need["result"] != "success" and (meant.get(job, True) or need["result"] != "skipped")]
+          print("\n".join(failed))
+          raise SystemExit(1 if failed else 0)
+          PY
